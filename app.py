@@ -7,7 +7,6 @@ from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
-from xml.sax.saxtml import escape
 
 st.set_page_config(page_title="StudyPaper AI", page_icon="📚", layout="wide")
 
@@ -412,3 +411,4 @@ Do not claim certainty about future exams. Distinguish observed patterns from su
 
 st.divider()
 st.caption("StudyPaper AI • Practice and revision assistant. AI-generated questions are not official, leaked or guaranteed exam questions.")
+
