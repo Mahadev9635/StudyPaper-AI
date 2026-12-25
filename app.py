@@ -1,288 +1,414 @@
 ﻿import streamlit as st
-import requests
-import io
-import json
-import re
+import requests, io, json, re
 from datetime import datetime
 from pypdf import PdfReader
 from docx import Document
 from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
-from xml.sax.saxutils import escape
+from xml.sax.saxtml import escape
 
 st.set_page_config(page_title="StudyPaper AI", page_icon="📚", layout="wide")
 
 st.markdown("""
 <style>
-.stApp {background: linear-gradient(135deg,#10152b,#192b49);}
-.hero {padding:28px;border-radius:22px;background:linear-gradient(110deg,#6338c9,#1476ad);color:white;margin-bottom:20px}
-.hero h1 {font-size:38px;margin:0}
-.hero p {font-size:16px;margin-bottom:0}
-.panel {background:#202d49;padding:20px;border-radius:16px;border:1px solid #405174}
-.stButton>button {border-radius:10px;font-weight:700}
+.stApp {background:linear-gradient(135deg,#10152b,#192b49)}
+.hero {padding:25px;border-radius:20px;background:linear-gradient(110deg,#6338c9,#1476ad);color:white;margin-bottom:20px}
+.hero h1 {font-size:36px;margin:0}
+.panel {background:#202d49;padding:18px;border-radius:15px;border:1px solid #405174}
+div.stButton>button {border-radius:10px;font-weight:700}
 </style>
 """, unsafe_allow_html=True)
 
 st.markdown("""
 <div class="hero">
-<h1>📚 StudyPaper AI</h1>
-<p>Upload your syllabus. Generate your exam preparation paper with AI.</p>
+<h1>📚 StudyPaper AI — Exam Master</h1>
+<p>Your syllabus, question bank, mock tests and study planner in one place.</p>
 </div>
 """, unsafe_allow_html=True)
 
-if "paper" not in st.session_state:
-    st.session_state.paper = ""
+defaults = {
+    "paper": "", "important": "", "unit_bank": "", "timetable": "",
+    "mock_questions": [], "mock_submitted": False,
+    "mock_score": None, "performance": [], "last_analysis": ""
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
-def extract_text(upload):
-    name = upload.name.lower()
+def extract_text(file):
+    name = file.name.lower()
     if name.endswith(".pdf"):
-        reader = PdfReader(upload)
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        return "\n".join(p.extract_text() or "" for p in PdfReader(file).pages)
     if name.endswith(".docx"):
-        doc = Document(upload)
-        return "\n".join(p.text for p in doc.paragraphs)
-    if name.endswith(".txt"):
-        return upload.getvalue().decode("utf-8", errors="replace")
-    raise ValueError("Unsupported file type.")
+        d = Document(file)
+        return "\n".join(p.text for p in d.paragraphs)
+    return file.getvalue().decode("utf-8", errors="replace")
 
-def generate_with_gemini(prompt, key, model):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    response = requests.post(
-        url,
-        json={"contents":[{"parts":[{"text":prompt}]}],
-              "generationConfig":{"temperature":0.7,"maxOutputTokens":8192}},
-        timeout=180
-    )
-    response.raise_for_status()
-    data = response.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"]
-
-def generate_with_groq(prompt, key, model):
-    response = requests.post(
+def ai_call(prompt, provider, key, model):
+    if provider == "Gemini":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        r = requests.post(url, json={
+            "contents":[{"parts":[{"text":prompt}]}],
+            "generationConfig":{"temperature":0.5,"maxOutputTokens":8192}
+        }, timeout=180)
+        r.raise_for_status()
+        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    r = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization":f"Bearer {key}"},
-        json={
-            "model":model,
-            "messages":[
-                {"role":"system","content":"You are an expert examination paper setter. Follow the supplied syllabus strictly."},
-                {"role":"user","content":prompt}
-            ],
-            "temperature":0.7,
-            "max_tokens":8000
-        },
+        json={"model":model,"messages":[
+            {"role":"system","content":"You are an expert exam preparation teacher. Follow the supplied syllabus carefully."},
+            {"role":"user","content":prompt}
+        ],"temperature":0.5,"max_tokens":8000},
         timeout=180
     )
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
 
-def make_docx(content, title):
-    doc = Document()
-    doc.add_heading(title, 0)
-    doc.add_paragraph("Generated by StudyPaper AI")
-    doc.add_paragraph("Generated on: " + datetime.now().strftime("%d %B %Y, %I:%M %p"))
+def parse_json(text):
+    text = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("AI response did not contain valid JSON. Generate again.")
+    return json.loads(text[start:end+1])
+
+def export_docx(content, title):
+    d = Document()
+    d.add_heading(title, 0)
+    d.add_paragraph("Generated by StudyPaper AI")
     for line in content.splitlines():
         line = line.strip()
         if not line:
             continue
         if line.startswith("# "):
-            doc.add_heading(line[2:], level=1)
+            d.add_heading(line[2:], 1)
         elif line.startswith("## "):
-            doc.add_heading(line[3:], level=2)
-        elif line.startswith("### "):
-            doc.add_heading(line[4:], level=3)
-        elif line.startswith(("- ", "* ")):
-            doc.add_paragraph(line[2:], style="List Bullet")
+            d.add_heading(line[3:], 2)
         else:
-            doc.add_paragraph(line)
-    output = io.BytesIO()
-    doc.save(output)
-    output.seek(0)
-    return output
+            d.add_paragraph(line)
+    b = io.BytesIO()
+    d.save(b)
+    b.seek(0)
+    return b
 
-def make_pdf(content, title):
-    output = io.BytesIO()
+def export_pdf(content, title):
+    b = io.BytesIO()
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="PaperTitle", parent=styles["Title"], alignment=TA_CENTER, fontSize=18, spaceAfter=15))
-    styles.add(ParagraphStyle(name="QuestionText", parent=styles["BodyText"], leading=15, spaceAfter=7))
-    story = [Paragraph(escape(title), styles["PaperTitle"])]
-    story.append(Paragraph("Generated by StudyPaper AI", styles["Normal"]))
-    story.append(Spacer(1, 8*mm))
+    story = [Paragraph(title, styles["Title"]), Spacer(1, 8*mm)]
     for line in content.splitlines():
         line = line.strip()
         if not line:
             story.append(Spacer(1, 3*mm))
-        elif line.startswith("# "):
-            story.append(Paragraph(escape(line[2:]), styles["Heading1"]))
-        elif line.startswith("## "):
-            story.append(Paragraph(escape(line[3:]), styles["Heading2"]))
-        elif line.startswith("### "):
-            story.append(Paragraph(escape(line[4:]), styles["Heading3"]))
         else:
-            story.append(Paragraph(escape(line).replace("\n", "<br/>"), styles["QuestionText"]))
-    SimpleDocTemplate(output, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm).build(story)
-    output.seek(0)
-    return output
+            story.append(Paragraph(
+                line.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;"),
+                styles["BodyText"]
+            ))
+            story.append(Spacer(1, 3*mm))
+    SimpleDocTemplate(b, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm).build(story)
+    b.seek(0)
+    return b
 
 with st.sidebar:
     st.header("⚙️ AI Settings")
     provider = st.selectbox("AI Provider", ["Gemini", "Groq"])
+    api_key = st.text_input("API Key", type="password")
     if provider == "Gemini":
-        api_key = st.text_input("Gemini API Key", type="password")
-        model = st.text_input("Gemini Model", value="gemini-3.5-flash-lite")
-        st.caption("Get a key from Google AI Studio.")
+        model = st.text_input("Model", "gemini-3.5-flash-lite")
+        st.caption("Gemini API key: Google AI Studio")
     else:
-        api_key = st.text_input("Groq API Key", type="password")
-        model = st.text_input("Groq Model", value="llama-3.3-70b-versatile")
-        st.caption("Get a key from Groq Console.")
+        model = st.text_input("Model", "llama-3.3-70b-versatile")
+        st.caption("Groq API key: Groq Console")
     st.divider()
-    st.caption("Your API key is used for the current request and is not saved by this app.")
+    st.caption("API key is used for requests and is not stored by this app.")
 
-left, right = st.columns([1, 1], gap="large")
+st.subheader("1. Your syllabus")
+syllabus_file = st.file_uploader("Upload syllabus PDF, DOCX or TXT", type=["pdf","docx","txt"], key="syllabus")
+syllabus = ""
+if syllabus_file:
+    try:
+        syllabus = extract_text(syllabus_file)
+        st.success(f"Syllabus extracted: {len(syllabus)} characters")
+        with st.expander("View syllabus text"):
+            st.text(syllabus[:5000])
+    except Exception as e:
+        st.error(f"File error: {e}")
 
-with left:
-    st.subheader("1. Upload your syllabus")
-    uploaded = st.file_uploader("Choose PDF, DOCX or TXT", type=["pdf","docx","txt"])
-    syllabus = ""
-    if uploaded:
-        try:
-            if uploaded.size > 15 * 1024 * 1024:
-                st.error("File is larger than 15 MB.")
-            else:
-                syllabus = extract_text(uploaded)
-                if syllabus.strip():
-                    st.success(f"Extracted {len(syllabus)} characters.")
-                    with st.expander("Preview extracted syllabus"):
-                        st.text(syllabus[:5000])
-                else:
-                    st.warning("No readable text found. Scanned PDFs need OCR before upload.")
-        except Exception as e:
-            st.error(f"Could not read file: {e}")
-
-    st.subheader("2. Exam details")
+st.subheader("2. Exam profile")
+c1, c2, c3 = st.columns(3)
+with c1:
     level = st.selectbox("Class / Course", [
-        "Class 1","Class 2","Class 3","Class 4","Class 5","Class 6",
-        "Class 7","Class 8","Class 9","Class 10","Class 11","Class 12",
-        "Diploma","BCA","BBA","B.Tech","BA","B.Sc","B.Com","MA","M.Sc",
-        "MCA","MBA","Other"
+        "Class 1","Class 2","Class 3","Class 4","Class 5","Class 6","Class 7",
+        "Class 8","Class 9","Class 10","Class 11","Class 12","Diploma",
+        "BCA","BBA","B.Tech","BA","B.Sc","B.Com","MCA","MBA","Other"
     ])
-    board = st.text_input("Board / University", placeholder="CBSE, ICSE, UP Board, University name...")
-    subject = st.text_input("Subject", placeholder="e.g. Mathematics, Physics, Blockchain")
-    exam = st.selectbox("Exam type", ["Semester Exam","Annual Exam","Unit Test","Mid-Term","Final Exam","Practice Test"])
-    language = st.selectbox("Question paper language", ["English","Hindi","Hinglish"])
+    subject = st.text_input("Subject", placeholder="e.g. Mathematics, Blockchain")
+with c2:
+    board = st.text_input("Board / University", placeholder="CBSE / ICSE / University")
+    language = st.selectbox("Language", ["English","Hindi","Hinglish"])
+with c3:
     difficulty = st.selectbox("Difficulty", ["Balanced Mix","Easy","Medium","Hard"])
-    marks = st.selectbox("Total marks", [30,40,50,60,70,80,100])
-    duration = st.selectbox("Exam duration", ["1 Hour","1.5 Hours","2 Hours","3 Hours"])
-    question_count = st.selectbox("Approx. number of questions", [20,30,40,50,70,100])
-    question_types = st.multiselect(
-        "Question types",
-        ["MCQ","True / False","Fill in the Blanks","Very Short Answer","Short Answer","Long Answer","Case Study"],
-        default=["MCQ","Short Answer","Long Answer"]
-    )
-    include_answers = st.checkbox("Generate answer key and explanations", value=True)
-    include_blueprint = st.checkbox("Include marking scheme and paper blueprint", value=True)
+    marks = st.selectbox("Paper marks", [30,40,50,60,70,80,100])
 
-    generate = st.button("✨ Generate Question Paper", type="primary", use_container_width=True)
+st.divider()
+tabs = st.tabs([
+    "📝 Question Paper", "⭐ Important Questions", "📚 Unit-wise Bank",
+    "🧪 Mock Test", "📊 Performance", "🗓️ Study Timetable", "📖 Previous Papers"
+])
 
-with right:
-    st.subheader("3. Your AI question paper")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.write("Your generated question paper, answers and marking scheme will appear here.")
-    st.write("Upload a syllabus and complete the exam details to begin.")
-    st.markdown('</div>', unsafe_allow_html=True)
+def ready():
+    if not syllabus.strip():
+        st.error("Upload a readable syllabus first.")
+        return False
+    if not subject.strip():
+        st.error("Enter the subject.")
+        return False
+    if not api_key.strip():
+        st.error("Enter your Gemini or Groq API key in the sidebar.")
+        return False
+    return True
 
-if generate:
-    if not uploaded or not syllabus.strip():
-        st.error("Please upload a readable syllabus first.")
-    elif not subject.strip():
-        st.error("Please enter the subject.")
-    elif not api_key.strip():
-        st.error("Please enter your selected AI provider API key in the sidebar.")
-    elif not question_types:
-        st.error("Please select at least one question type.")
-    else:
-        prompt = f"""
-You are an expert school, college and university examination paper setter.
-
-Create a complete practice examination paper using ONLY the supplied syllabus.
-Do not claim these are leaked, official, guaranteed or confirmed exam questions.
-Clearly label the paper as AI-generated practice material.
-
-STUDENT DETAILS:
+def base_context():
+    return f"""
 Class/course: {level}
 Board/university: {board or 'Not specified'}
 Subject: {subject}
-Exam: {exam}
 Language: {language}
 Difficulty: {difficulty}
-Total marks: {marks}
-Duration: {duration}
-Approximate number of questions: {question_count}
-Question types: {", ".join(question_types)}
-Answer key required: {include_answers}
-Blueprint required: {include_blueprint}
-
-REQUIREMENTS:
-1. Cover all units and chapters in the uploaded syllabus as evenly as possible.
-2. Include a mix of important concepts, definitions, applications and conceptual questions.
-3. Avoid duplicate questions and topics not present in the syllabus.
-4. Assign marks to every question and ensure the total adds up to {marks}.
-5. Number all questions clearly.
-6. For MCQs provide four options and identify the correct answer only in the answer key.
-7. Add clear instructions for students.
-8. If requested, provide answer key with explanations and marking points.
-9. If requested, provide a section-wise blueprint showing question count and marks.
-10. If the syllabus does not provide enough information, state the limitation rather than inventing topics.
-11. Use the requested language: {language}.
-12. Make the output clean and ready to print.
-
-OUTPUT FORMAT:
-# {subject} - Practice Question Paper
-## Exam Details
-## General Instructions
-## Section A, B, C...
-## Answer Key and Explanations (if requested)
-## Marking Scheme / Blueprint (if requested)
-
-UPLOADED SYLLABUS:
-{syllabus[:45000]}
+SYLLABUS:
+{syllabus[:35000]}
 """
-        try:
-            with st.spinner("AI is analysing your syllabus and preparing the paper..."):
-                if provider == "Gemini":
-                    result = generate_with_gemini(prompt, api_key.strip(), model.strip())
-                else:
-                    result = generate_with_groq(prompt, api_key.strip(), model.strip())
-                st.session_state.paper = result
-                st.session_state.paper_title = f"{subject} - {exam} Practice Paper"
-                st.success("Your practice paper is ready!")
-        except Exception as e:
-            st.error(f"AI generation failed: {e}")
-            st.info("Check your API key, model name and internet connection.")
 
-if st.session_state.paper:
-    st.divider()
-    st.subheader("📄 Generated Question Paper")
-    edited = st.text_area("Review and edit your paper", value=st.session_state.paper, height=600)
-    st.session_state.paper = edited
-    title = getattr(st.session_state, "paper_title", "StudyPaper AI Practice Paper")
-    docx_file = make_docx(edited, title)
-    pdf_file = make_pdf(edited, title)
-    c1, c2 = st.columns(2)
-    with c1:
-        st.download_button("⬇️ Download Word (.docx)", data=docx_file,
-                           file_name="StudyPaper_AI_Question_Paper.docx",
-                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                           use_container_width=True)
-    with c2:
-        st.download_button("⬇️ Download PDF", data=pdf_file,
-                           file_name="StudyPaper_AI_Question_Paper.pdf",
-                           mime="application/pdf", use_container_width=True)
-    st.caption("Note: PDF export uses standard fonts; for complex scripts such as Hindi, use the Word download for best text rendering.")
+with tabs[0]:
+    st.subheader("Generate complete exam paper")
+    exam = st.selectbox("Exam type", ["Semester Exam","Annual Exam","Unit Test","Mid-Term","Final Exam","Practice Test"], key="exam_type")
+    duration = st.selectbox("Duration", ["1 Hour","1.5 Hours","2 Hours","3 Hours"])
+    qtypes = st.multiselect("Question types", [
+        "MCQ","True / False","Fill in the Blanks","Very Short Answer",
+        "Short Answer","Long Answer","Case Study"
+    ], default=["MCQ","Short Answer","Long Answer"])
+    answers = st.checkbox("Include answer key and explanations", True)
+    blueprint = st.checkbox("Include marking scheme", True)
+    if st.button("✨ Generate Question Paper", type="primary", key="make_paper"):
+        if ready():
+            prompt = f"""Create a printable syllabus-based practice exam. Do not claim questions are leaked or guaranteed.
+{base_context()}
+Exam: {exam}; marks: {marks}; duration: {duration}; types: {qtypes}.
+Cover all units, avoid duplicates and out-of-syllabus content. Assign marks totaling exactly {marks}.
+Include clear instructions. Include answer key/explanations: {answers}. Include marking scheme: {blueprint}.
+Use headings, sections and numbered questions."""
+            try:
+                with st.spinner("Preparing your question paper..."):
+                    st.session_state.paper = ai_call(prompt, provider, api_key.strip(), model.strip())
+                st.success("Question paper generated!")
+            except Exception as e:
+                st.error(f"Generation failed: {e}")
+    if st.session_state.paper:
+        st.session_state.paper = st.text_area("Edit your question paper", st.session_state.paper, height=450, key="paper_editor")
+        st.download_button("Download PDF", export_pdf(st.session_state.paper, subject+" Practice Paper"),
+                           "StudyPaper_Question_Paper.pdf", "application/pdf")
+        st.download_button("Download Word", export_docx(st.session_state.paper, subject+" Practice Paper"),
+                           "StudyPaper_Question_Paper.docx",
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+with tabs[1]:
+    st.subheader("⭐ Most important questions")
+    count = st.slider("Number of important questions", 10, 50, 20, key="important_count")
+    if st.button("Find important questions", key="make_important"):
+        if ready():
+            prompt = f"""From this syllabus, create {count} high-priority exam preparation questions.
+{base_context()}
+Group by unit if possible. Mix conceptual, definition, application and analytical questions.
+Explain briefly why each topic matters. Never guarantee that a question will appear in an actual exam."""
+            try:
+                with st.spinner("Finding high-priority topics..."):
+                    st.session_state.important = ai_call(prompt, provider, api_key.strip(), model.strip())
+            except Exception as e:
+                st.error(str(e))
+    if st.session_state.important:
+        st.markdown(st.session_state.important)
+        st.download_button("Download important questions",
+            export_docx(st.session_state.important, "Important Questions"),
+            "Important_Questions.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+with tabs[2]:
+    st.subheader("📚 Unit-wise question bank")
+    unit_count = st.selectbox("Questions per unit", [5,10,15,20], index=1)
+    if st.button("Generate unit-wise bank", key="make_bank"):
+        if ready():
+            prompt = f"""Analyse the syllabus and identify its actual units and chapters.
+{base_context()}
+Create {unit_count} questions per unit. For each unit include MCQ, short and long questions.
+Add answers or key points after each unit. Do not invent unit names or topics."""
+            try:
+                with st.spinner("Building unit-wise question bank..."):
+                    st.session_state.unit_bank = ai_call(prompt, provider, api_key.strip(), model.strip())
+            except Exception as e:
+                st.error(str(e))
+    if st.session_state.unit_bank:
+        st.markdown(st.session_state.unit_bank)
+        st.download_button("Download question bank",
+            export_docx(st.session_state.unit_bank, "Unit-wise Question Bank"),
+            "Unit_Question_Bank.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+with tabs[3]:
+    st.subheader("🧪 Automatic mock test")
+    number = st.selectbox("Number of MCQs", [5,10,15,20], index=1)
+    if st.button("Create mock test", key="create_mock"):
+        if ready():
+            prompt = f"""Create exactly {number} multiple choice questions using this syllabus.
+{base_context()}
+Return ONLY valid JSON in this format:
+{{"questions":[{{"question":"...","options":["A. ...","B. ...","C. ...","D. ..."],"answer":0,"explanation":"..."}}]}}
+answer must be the zero-based index of the correct option. Make questions unambiguous."""
+            try:
+                with st.spinner("Creating mock test..."):
+                    raw = ai_call(prompt, provider, api_key.strip(), model.strip())
+                    data = parse_json(raw)
+                    qs = data.get("questions", [])
+                    if not qs:
+                        raise ValueError("No questions returned.")
+                    st.session_state.mock_questions = qs
+                    st.session_state.mock_submitted = False
+                    st.session_state.mock_score = None
+            except Exception as e:
+                st.error(f"Mock test error: {e}")
+    if st.session_state.mock_questions:
+        qs = st.session_state.mock_questions
+        if not st.session_state.mock_submitted:
+            with st.form("mock_exam_form"):
+                selected = []
+                for i, q in enumerate(qs):
+                    st.markdown(f"**Q{i+1}. {q.get('question','')}**")
+                    opts = q.get("options", [])
+                    selected.append(st.radio("Choose answer", opts, key=f"mock_{i}", index=None))
+                submitted = st.form_submit_button("Submit mock test")
+            if submitted:
+                score = 0
+                for i, q in enumerate(qs):
+                    if selected[i] is not None:
+                        opts = q.get("options", [])
+                        try:
+                            chosen = opts.index(selected[i])
+                            if chosen == int(q.get("answer", -1)):
+                                score += 1
+                        except (ValueError, TypeError):
+                            pass
+                st.session_state.mock_score = score
+                st.session_state.mock_submitted = True
+                st.session_state.performance.append({
+                    "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "subject": subject,
+                    "score": score,
+                    "total": len(qs)
+                })
+                st.rerun()
+        else:
+            score = st.session_state.mock_score
+            st.metric("Your score", f"{score}/{len(qs)}", f"{round(score/len(qs)*100)}%")
+            for i, q in enumerate(qs):
+                correct = int(q.get("answer", -1))
+                opts = q.get("options", [])
+                st.markdown(f"**Q{i+1}. {q.get('question','')}**")
+                if 0 <= correct < len(opts):
+                    st.write("Correct answer:", opts[correct])
+                st.caption(q.get("explanation", ""))
+            if st.button("Try another mock test"):
+                st.session_state.mock_questions = []
+                st.session_state.mock_submitted = False
+                st.session_state.mock_score = None
+                st.rerun()
+
+with tabs[4]:
+    st.subheader("📊 Student performance tracking")
+    records = st.session_state.performance
+    if records:
+        total_attempts = len(records)
+        avg = sum(x["score"]/x["total"]*100 for x in records)/total_attempts
+        a,b,c = st.columns(3)
+        a.metric("Mock tests", total_attempts)
+        b.metric("Average score", f"{avg:.1f}%")
+        c.metric("Best score", f"{max(x['score']/x['total']*100 for x in records):.1f}%")
+        st.dataframe(records, use_container_width=True)
+        st.info("Tracking is currently held in this browser session. It resets when the session is cleared.")
+        if st.button("Clear performance history"):
+            st.session_state.performance = []
+            st.rerun()
+    else:
+        st.info("Complete a mock test to start tracking your performance.")
+
+with tabs[5]:
+    st.subheader("🗓️ AI study timetable")
+    days = st.selectbox("Plan duration", [7,14,21,30])
+    hours = st.slider("Study hours per day", 1, 12, 4)
+    exam_date = st.date_input("Exam date", value=datetime.now().date())
+    if st.button("Create my study timetable", key="make_timetable"):
+        if ready():
+            prompt = f"""Create a realistic {days}-day study timetable for this student.
+{base_context()}
+Study time: {hours} hours/day. Exam date: {exam_date}.
+Allocate time to every syllabus unit, revision, practice questions and mock tests.
+Provide daily goals, breaks and a final revision plan. Do not assume topics absent from syllabus."""
+            try:
+                with st.spinner("Planning your study schedule..."):
+                    st.session_state.timetable = ai_call(prompt, provider, api_key.strip(), model.strip())
+            except Exception as e:
+                st.error(str(e))
+    if st.session_state.timetable:
+        st.markdown(st.session_state.timetable)
+        st.download_button("Download timetable",
+            export_docx(st.session_state.timetable, "Study Timetable"),
+            "Study_Timetable.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+with tabs[6]:
+    st.subheader("📖 Previous year paper analysis")
+    previous_files = st.file_uploader(
+        "Upload previous question papers (PDF, DOCX or TXT)",
+        type=["pdf","docx","txt"], accept_multiple_files=True, key="previous_files"
+    )
+    previous_text = ""
+    if previous_files:
+        try:
+            previous_text = "\n\n".join(
+                f"PREVIOUS PAPER: {f.name}\n{extract_text(f)}"
+                for f in previous_files
+            )
+            st.success(f"{len(previous_files)} previous paper(s) loaded.")
+        except Exception as e:
+            st.error(f"Could not read previous paper: {e}")
+    if st.button("Analyse previous papers", key="analyse_previous"):
+        if not ready():
+            pass
+        elif not previous_text.strip():
+            st.error("Upload at least one previous paper.")
+        else:
+            prompt = f"""Analyse these previous exam papers against the current syllabus.
+{base_context()}
+PREVIOUS PAPERS:
+{previous_text[:25000]}
+Report:
+1. Topics and units appearing repeatedly.
+2. Question formats and marks patterns.
+3. Topics present in syllabus but not seen in uploaded papers.
+4. Revision priorities based on evidence in these papers.
+5. Practice questions inspired by recurring themes.
+Do not claim certainty about future exams. Distinguish observed patterns from suggestions."""
+            try:
+                with st.spinner("Analysing previous papers..."):
+                    st.session_state.last_analysis = ai_call(prompt, provider, api_key.strip(), model.strip())
+            except Exception as e:
+                st.error(str(e))
+    if st.session_state.last_analysis:
+        st.markdown(st.session_state.last_analysis)
+        st.download_button("Download analysis",
+            export_docx(st.session_state.last_analysis, "Previous Paper Analysis"),
+            "Previous_Paper_Analysis.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
 st.divider()
-st.markdown("### 💡 How to get better results")
-st.write("Upload a clear, text-based syllabus. Include all units and topics. Review the AI-generated practice paper before using it for exam preparation.")
-st.caption("StudyPaper AI • AI-generated practice questions are not a prediction or guarantee of actual exam questions.")
+st.caption("StudyPaper AI • Practice and revision assistant. AI-generated questions are not official, leaked or guaranteed exam questions.")
